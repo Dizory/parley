@@ -1,0 +1,38 @@
+[package]
+name = "parley"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[lib]
+name = "parley_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+parley-matrix = { path = "../crates/parley-matrix" }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+dirs = "6"
+sha2 = "0.10"
+tempfile = "3"
+tauri = { version = "2", features = ["tray-icon"] }
+parley-relay = { path = "../crates/parley-relay" }
+parley-inbox = { path = "../crates/parley-inbox" }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+uuid = {version = "1", features = ["serde", "v4"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

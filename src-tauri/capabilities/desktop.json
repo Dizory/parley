@@ -1,0 +1,14 @@
+{
+  "identifier": "desktop-updates",
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "updater:default",
+    "process:allow-restart"
+  ]
+}
