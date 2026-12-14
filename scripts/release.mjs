@@ -53,10 +53,21 @@ assert(Object.keys(platforms).length,'Supply at least one signed desktop install
 if(values.android){
   assert(statSync(values.android).size>0 && values.android.endsWith('.apk'));
   const jar=process.env.APK_SIGNER_JAR;
-  execFileSync(jar ? 'java' : 'apksigner',[...(jar ? ['-jar',jar] : []),'verify',values.android],{stdio:'inherit'});
+  const certs=execFileSync(jar ? 'java' : 'apksigner',
+    [...(jar ? ['-jar',jar] : []),'verify','--print-certs',values.android],{encoding:'utf8'});
+  // An APK signed by a different key cannot update an existing installation.
+  const fingerprints=[...certs.matchAll(/^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]{64})\r?$/gm)];
+  assert.deepEqual(fingerprints.map(match=>match[1]),
+    ['0e83cbb8021e388c7bdba6c9ccd2f2373f472fa9585f817ad41cb865f57e6a7c'],'Unexpected APK signer');
+  const info=execFileSync('aapt2',['dump','badging',values.android],{encoding:'utf8'});
+  const pkg=info.split(/\r?\n/)[0];
+  assert(pkg.startsWith("package: name='"+config.identifier+"' ") && pkg.includes(" versionName='"+version+"'"),'Wrong APK package or version');
+  assert.match(info,/^native-code: 'arm64-v8a'\r?$/m);
   assets.set('Parley_'+version+'_arm64.apk',readFileSync(values.android));
 }
-const manifest={version,notes,pub_date:new Date().toISOString(),platforms};
+// Keep latest.json byte-identical across partial uploads of the same commit.
+const timestamp=execFileSync('git',['show','-s','--format=%cI','HEAD'],{encoding:'utf8'}).trim();
+const manifest={version,notes,pub_date:new Date(timestamp).toISOString(),platforms};
 assets.set('latest.json',Buffer.from(JSON.stringify(manifest,null,2)+'\n'));
 const digest = data=>createHash('sha256').update(data).digest('hex');
 const checksums = [...assets].map(([n,b])=>digest(b)+'  '+n+'\n').join('');
@@ -80,7 +91,13 @@ if(values.publish){
     return res.json();
   };
   assert.equal((await request(api+'/commits/main')).sha,head,'Push the release commit first');
-  const existing=(await request(api+'/releases?per_page=100')).find(r=>r.tag_name===tag);
+  const releases=await request(api+'/releases?per_page=100');
+  const previous=releases.find(r=>!r.draft && !r.prerelease);
+  for(const ext of ['.exe','.AppImage','.apk']){
+    if(previous?.assets.some(asset=>asset.name.endsWith(ext)))
+      assert([...assets.keys()].some(name=>name.endsWith(ext)),'Missing previously published platform '+ext);
+  }
+  const existing=releases.find(r=>r.tag_name===tag);
   if(existing)assert(existing.draft && existing.target_commitish===head,'Release exists or draft has a different commit');
   const release=existing??await request(api+'/releases','POST',{tag_name:tag,target_commitish:head,name:'Parley '+tag,body:notes,draft:true});
   console.log('Draft '+release.id);

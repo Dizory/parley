@@ -62,6 +62,17 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     Ok(())
 }
 
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+fn root() -> Result<PathBuf> {
+    std::env::var_os("PARLEY_TEST_ROOT")
+        .map(PathBuf::from)
+        .ok_or("no_test_sandbox")
+}
+
+#[cfg(not(test))]
 fn root() -> Result<PathBuf> {
     dirs::data_local_dir()
         .map(|p| p.join("com.dizory.parley"))
