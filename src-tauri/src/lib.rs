@@ -18,6 +18,8 @@ struct AppState {
     active: Mutex<Option<Arc<Account>>>,
     #[cfg(desktop)]
     russian: std::sync::atomic::AtomicBool,
+    #[cfg(desktop)]
+    uncertain: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -83,6 +85,17 @@ async fn logout(state: State<'_, AppState>) -> Result<()> {
 
 #[tauri::command]
 async fn sync_rooms(state: State<'_, AppState>) -> Result<Vec<Room>> {
+    #[cfg(desktop)]
+    if state
+        .uncertain
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err("queue_unconfirmed");
+    }
+    sync_account(&state).await
+}
+
+async fn sync_account(state: &AppState) -> Result<Vec<Room>> {
     let account = state.get().await?;
     let events = account
         .matrix
@@ -174,6 +187,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let app = app
+        .setup(desktop::setup)
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![

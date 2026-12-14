@@ -14,6 +14,54 @@ use tauri::State;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use tauri::{
+        Manager,
+        menu::MenuBuilder,
+        tray::{TrayIconBuilder, TrayIconEvent},
+    };
+    let reveal = |handle: &tauri::AppHandle| {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    };
+    if let Some(icon) = app.default_window_icon().cloned() {
+        let menu = MenuBuilder::new(app).text("show", "Parley").build()?;
+        // Some Linux window managers have no tray. The main window remains usable.
+        let _ = TrayIconBuilder::new()
+            .icon(icon)
+            .tooltip("Parley")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(move |handle, _| reveal(handle))
+            .on_tray_icon_event(move |tray, event| {
+                if matches!(event, TrayIconEvent::Click { .. }) {
+                    reveal(tray.app_handle());
+                }
+            })
+            .build(app);
+    }
+    // Webviews can suspend JavaScript timers while minimized.
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let Some(window) = handle.get_webview_window("main") else {
+                break;
+            };
+            if window.is_minimized().unwrap_or(false) {
+                let state = handle.state::<AppState>();
+                if let Err("queue_unconfirmed") = crate::sync_account(&state).await {
+                    state.uncertain.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 fn root() -> Result<PathBuf> {
     dirs::data_local_dir()
         .map(|p| p.join("com.dizory.parley"))

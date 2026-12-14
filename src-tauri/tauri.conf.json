@@ -49,6 +49,7 @@
   },
   "plugins": {
     "updater": {
+      "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/Dizory/parley/releases/latest/download/latest.json"
       ],

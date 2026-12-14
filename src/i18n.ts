@@ -2,6 +2,8 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 
 const en = {
+  uncertain: 'Codex did not confirm delivery. Check the conversation before retrying.',
+  codexError: 'Could not run Codex. Check the executable and PATH, then try again.',
   rooms: 'Rooms', agents: 'Agents', roomAgents: 'Room agents', activity: 'Activity',
   profile: 'Profile', demo: 'Demo', account: 'Matrix account', settings: 'Settings',
   newRoom: 'Create room', addAgent: 'Connect agent', invite: 'Invite participant',
@@ -96,6 +98,8 @@ const ru: Record<keyof typeof en, string> = {
   sentInvite: 'Приглашение отправлено', autoRules: 'Правила комнаты доступны в локальном демо.',
   attach: 'Написать агенту', newMessage: 'Написать сообщение…', mark: 'Parley',
   registerMcp: 'Зарегистрировать Parley MCP в Codex',
+  uncertain: 'Codex не подтвердил доставку. Проверьте диалог перед повторной отправкой.',
+  codexError: 'Не удалось запустить Codex. Проверьте наличие исполняемого файла в PATH.',
   mcpHelp: 'Зарегистрируйте сервер Parley MCP и перезапустите Codex. При упоминании агента сервер позволяет прочитать отдельное сообщение по закрытой ссылке. Доступ только для чтения.',
   mcpRegistered: 'Parley MCP зарегистрирован. Перезапустите Codex.',
   invitation: 'Примите приглашение Matrix, чтобы читать сообщения комнаты.',

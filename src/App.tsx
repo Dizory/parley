@@ -105,12 +105,12 @@ export function App() {
           const linked = await matrix.bindings();
           if (active) setBindings(linked);
         }
-      } catch {
-        if (active) setError('networkError');
+      } catch (reason) {
+        if (active) setError(reason === 'queue_unconfirmed' ? 'uncertain' : 'networkError');
       }
     };
     void run();
-    const timer = window.setInterval(() => void run(), 10000);
+    const timer = window.setInterval(() => { if (!document.hidden) void run(); }, 10000);
     return () => { active = false; window.clearInterval(timer); };
   }, [account]);
   useEffect(() => {
@@ -164,7 +164,11 @@ export function App() {
     if (busy) return;
     setError(undefined);
     setBusy(true);
-    try { await action(); } catch { setError('networkError'); } finally { setBusy(false); }
+    try { await action(); } catch (reason) {
+      setError(reason === 'codex_missing' || reason === 'codex_failed' ? 'codexError' :
+        reason === 'queue_unconfirmed' ? 'uncertain' :
+        reason === 'invalid_binding' ? 'invalidBinding' : 'networkError');
+    } finally { setBusy(false); }
   }
   async function refresh() {
     const list = await matrix.sync();
