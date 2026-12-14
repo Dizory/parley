@@ -52,7 +52,8 @@ for(const [target,file,ext] of [
 assert(Object.keys(platforms).length,'Supply at least one signed desktop installer');
 if(values.android){
   assert(statSync(values.android).size>0 && values.android.endsWith('.apk'));
-  execFileSync('apksigner',['verify',values.android],{stdio:'inherit'});
+  const jar=process.env.APK_SIGNER_JAR;
+  execFileSync(jar ? 'java' : 'apksigner',[...(jar ? ['-jar',jar] : []),'verify',values.android],{stdio:'inherit'});
   assets.set('Parley_'+version+'_arm64.apk',readFileSync(values.android));
 }
 const manifest={version,notes,pub_date:new Date().toISOString(),platforms};

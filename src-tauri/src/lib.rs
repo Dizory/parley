@@ -105,12 +105,7 @@ async fn sync_account(state: &AppState) -> Result<Vec<Room>> {
     #[cfg(desktop)]
     {
         let ru = state.russian.load(std::sync::atomic::Ordering::Relaxed);
-        if !events.is_empty() {
-            let routes = account.routes.clone();
-            tauri::async_runtime::spawn_blocking(move || routes.dispatch(events, ru))
-                .await
-                .map_err(|_| "relay_task")??;
-        }
+        account.routes.dispatch(&account.matrix, events, ru).await?;
     }
     #[cfg(mobile)]
     drop(events);
@@ -201,6 +196,8 @@ pub fn run() {
             invite,
             join,
             desktop::bindings,
+            desktop::deliveries,
+            desktop::resolve_delivery,
             desktop::bind,
             desktop::unbind,
             desktop::register_mcp,

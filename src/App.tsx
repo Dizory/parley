@@ -1,9 +1,10 @@
-import { ArrowLeft, ArrowUp, AtSign, Bot, CheckCheck, ChevronRight, CircleUserRound, Hash, Layers3, ListChecks, LockKeyhole, MessageSquare, MoreHorizontal, Plus, Search, Settings, Shield, UserPlus, Users, X } from 'lucide-react';
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, ArrowUp, AtSign, Bot, CheckCheck, ChevronRight, CircleUserRound, ClipboardList, Hash, Layers3, ListChecks, LockKeyhole, MessageSquare, MoreHorizontal, Plus, Search, Settings, Shield, UserPlus, Users, X } from 'lucide-react';
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { isAndroid, isDesktop, matrix, type Binding, type Message, type Room } from './bridge';
+import { isAndroid, isDesktop, matrix, type Binding, type Delivery, type Message, type Room } from './bridge';
 import { addressedMessage, aliasError, type Copy, type DemoRoom, localText, me, type Person, readStorage, sampleRooms } from './demo';
 import type { Text } from './i18n';
+import { DeliveryJournal, needsReview } from './DeliveryJournal';
 import { check, openReleases } from './updates';
 
 const tabs = [
@@ -11,7 +12,7 @@ const tabs = [
   { id: 'activity', Icon: ListChecks }, { id: 'profile', Icon: CircleUserRound },
 ] as const;
 type Page = (typeof tabs)[number]['id'] | 'chat';
-type Panel = 'settings' | 'newRoom' | 'addAgent' | 'people' | 'invite' | 'rules' | 'propose' | 'address' | 'person' | 'options' | 'choose';
+type Panel = 'settings' | 'newRoom' | 'addAgent' | 'people' | 'invite' | 'rules' | 'propose' | 'address' | 'person' | 'options' | 'choose' | 'deliveryJournal';
 
 function Avatar({ name, color, agent, live }: { name: string; color: string; agent?: boolean; live?: boolean }) {
   return <span aria-hidden="true" className={'avatar' + (live ? ' live' : '')} style={{ background: color }}>{agent ? <Bot size={23} /> : name.charAt(0).toUpperCase()}</span>;
@@ -19,11 +20,12 @@ function Avatar({ name, color, agent, live }: { name: string; color: string; age
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const heading = useId();
   const { t } = useTranslation();
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} onCancel={(event) => { event.preventDefault(); close(); }} onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
+  return <dialog ref={ref} aria-labelledby={heading} onCancel={(event) => { event.preventDefault(); close(); }} onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
     <section>
-      <div className="dialogHead"><h2>{title}</h2><button className="icon" aria-label={t('close')} onClick={close}><X /></button></div>
+      <div className="dialogHead"><h2 id={heading}>{title}</h2><button className="icon" aria-label={t('close')} onClick={close}><X /></button></div>
       {children}
     </section>
   </dialog>;
@@ -49,6 +51,10 @@ export function App() {
   const [remoteId, setRemoteId] = useState('');
   const [history, setHistory] = useState<{ scope: string; messages: Message[] }>({ scope: '', messages: [] });
   const [bindings, setBindings] = useState<Binding[]>([]);
+  const [journal, setJournal] = useState<{ account?: string; entries: Delivery[]; unavailable: boolean; loading: boolean }>({
+    entries: [], unavailable: false, loading: false,
+  });
+  const journalRequest = useRef(0);
   const [startup, setStartup] = useState(() => readStorage('parley.startup', true));
   const [updateState, setUpdateState] = useState<Text>();
   const [version, setVersion] = useState('');
@@ -57,6 +63,10 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+
+  const showJournal = isDesktop && Boolean(account);
+  const journalEntries = journal.account === account ? journal.entries : [];
+  const unresolvedDeliveries = journalEntries.filter(needsReview).length;
 
   const localRoom = rooms.find((item) => item.id === demoId);
   const remoteRoom = remoteRooms.find((item) => item.id === remoteId);
@@ -107,6 +117,8 @@ export function App() {
         }
       } catch (reason) {
         if (active) setError(reason === 'queue_unconfirmed' ? 'uncertain' : 'networkError');
+      } finally {
+        if (active) await refreshJournal();
       }
     };
     void run();
@@ -139,6 +151,7 @@ export function App() {
     setError(undefined);
     setFeedback(undefined);
     setPanel(next);
+    if (next === 'deliveryJournal') void refreshJournal();
   }
   function close() {
     setPanel(undefined);
@@ -166,14 +179,34 @@ export function App() {
     setBusy(true);
     try { await action(); } catch (reason) {
       setError(reason === 'codex_missing' || reason === 'codex_failed' ? 'codexError' :
-        reason === 'queue_unconfirmed' ? 'uncertain' :
+        reason === 'profile_busy' ? 'profileBusy' : reason === 'queue_unconfirmed' ? 'uncertain' :
         reason === 'invalid_binding' ? 'invalidBinding' : 'networkError');
     } finally { setBusy(false); }
   }
+  async function refreshJournal() {
+    if (!isDesktop || !account) return false;
+    const request = ++journalRequest.current;
+    setJournal((previous) => ({
+      account, entries: previous.account === account ? previous.entries : [],
+      loading: true, unavailable: previous.account === account && previous.unavailable,
+    }));
+    try {
+      const entries = await matrix.deliveries();
+      if (journalRequest.current === request) setJournal({ account, entries, loading: false, unavailable: false });
+      return true;
+    } catch {
+      if (journalRequest.current === request) setJournal((previous) => ({ ...previous, loading: false, unavailable: true }));
+      return false;
+    }
+  }
   async function refresh() {
-    const list = await matrix.sync();
-    setRemoteRooms(list);
-    setRemoteId((current) => list.some((item) => item.id === current) ? current : list[0]?.id ?? '');
+    try {
+      const list = await matrix.sync();
+      setRemoteRooms(list);
+      setRemoteId((current) => list.some((item) => item.id === current) ? current : list[0]?.id ?? '');
+    } finally {
+      await refreshJournal();
+    }
   }
   async function update(install: boolean) {
     setUpdateState('checking');
@@ -275,6 +308,12 @@ export function App() {
   const showPerson = (id: string) => { setPersonId(id); open('person'); };
   const notices = account ? [] : rooms.filter((item) => item.proposal);
   const activity = () => notices.length ? notices.map((item) => <button className="mobileRow" key={item.id} onClick={() => { selectRoom(item.id); open('rules'); }}><span className="mobileIcon violet"><ListChecks /></span><span className="cut"><b>{copy(item.name)}</b><small>{t('proposal')}</small></span><ChevronRight /></button>) : <p>{t('noActivity')}</p>;
+  const journalEntry = (mobile: boolean) => <button
+    className={mobile ? 'mobileRow journalLink' : 'roomRow journalLink'} onClick={() => open('deliveryJournal')}>
+    <ClipboardList /><span className="cut">{t('deliveryJournal')}</span>
+    {unresolvedDeliveries > 0 && <span className="journalBadge" aria-label={t('deliveryUnresolvedCount', { count: unresolvedDeliveries })}>{unresolvedDeliveries}</span>}
+    {mobile && <ChevronRight />}
+  </button>;
   const renderAgent = (person: Person, mobile: boolean) => <div className={mobile ? 'botLine' : 'sidebarAgent'} key={person.id}>
     <button className={mobile ? 'mobileRow' : 'agentRow'} onClick={() => showPerson(person.id)}>{face(person, true)}<span className="cut"><b>{copy(person.name)}</b><small>{person.task ? copy(person.task) : t('agent')}</small></span></button>
     {mobile && <button className="round" aria-label={t('attach') + ' ' + copy(person.name)} onClick={() => chooseRecipient(copy(person.name))}>@</button>}
@@ -294,6 +333,7 @@ export function App() {
         <div className="sideHead">{t('roomAgents')}{agentAdd && icon('addAgent', <Plus />, () => open('addAgent'))}</div>
         {roomAgents.map((person) => renderAgent(person, false))}
         {agentAdd && <button className="agentRow dim" onClick={() => open('addAgent')}><Plus />{t('addAgent')}</button>}
+        {showJournal && journalEntry(false)}
       </nav>
       <footer><button className="agentRow" onClick={() => open('settings')}>{face(me, true)}<span className="cut"><b>{account ?? t('local')}</b><small>{account ? t('matrix') : t('demo')}</small></span></button>{icon('settings', <Settings />, () => open('settings'))}</footer>
     </aside>
@@ -307,7 +347,7 @@ export function App() {
           {roomAgents.map((person) => renderAgent(person, true))}
           {icon('roomRules', <ListChecks />, () => open('rules'))}{icon('invite', <UserPlus />, () => open('invite'))}
           {isAndroid && <p className="notice"><Shield />{t('androidAgents')}</p>}</>}
-        {page === 'activity' && activity()}
+        {page === 'activity' && (showJournal ? journalEntry(true) : activity())}
         {page === 'profile' && <button className="mobileRow" onClick={() => open('settings')}>{face(me, true)}<span className="cut"><b>{account ?? t('local')}</b><small>{t('settings')}</small></span><ChevronRight /></button>}
       </div>
       <nav className="tabs" aria-label="Parley">{tabs.map(({ id, Icon }) => <button key={id} className={page === id ? 'selected' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><span><Icon /></span>{t(id)}</button>)}</nav>
@@ -349,12 +389,16 @@ export function App() {
       </div>
     </main>
     {panel && <Dialog key={panel} title={t(panel === 'person' ? (selectedPerson?.agent ? 'agent' : 'people') : panel === 'address' ? 'address' : panel)} close={close}>
+      {panel === 'deliveryJournal' && showJournal && <DeliveryJournal
+        entries={journalEntries} rooms={remoteRooms} bindings={bindings}
+        refresh={refreshJournal} unavailable={journal.account === account && journal.unavailable}
+        loading={journal.account !== account || journal.loading} />}
       {panel === 'settings' && <>
         <label>{t('language')}<select value={i18n.language} onChange={(event) => void i18n.changeLanguage(event.target.value)}><option value="ru">Русский</option><option value="en">English</option></select></label>
         <hr />
         {account ? <><b>{account}</b><button className="primary" disabled={busy} onClick={() => void transaction(async () => {
           try { await matrix.logout(); } finally {
-            setAccount(undefined); setRemoteRooms([]); setRemoteId(''); setBindings([]); setDraftState({ scope: '', value: '' }); setRecipientState({ scope: '', value: '' }); setHistory({ scope: '', messages: [] }); close();
+            journalRequest.current += 1; setJournal({ entries: [], loading: false, unavailable: false }); setAccount(undefined); setRemoteRooms([]); setRemoteId(''); setBindings([]); setDraftState({ scope: '', value: '' }); setRecipientState({ scope: '', value: '' }); setHistory({ scope: '', messages: [] }); close();
           }
         })}>{t('logout')}</button></> : <>
           <p>{t('matrixLogin')}</p>

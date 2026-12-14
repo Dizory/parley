@@ -232,3 +232,30 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
 .app.android dialog { max-width: 540px; width: 100%; margin: auto auto 0; border-radius: 24px 24px 0 0; padding: 14px 20px max(24px, env(safe-area-inset-bottom)); border: 0; }
 .app.android dialog::before { content: ""; display: block; width: 35px; height: 4px; background: #666; border-radius: 5px; margin: 0 auto 12px; }
 .app.android dialog button { min-height: 44px; }
+
+.journalLink.roomRow { margin-top: 21px; }
+.journalBadge {
+  margin-left: auto;
+  border-radius: 12px;
+  padding: 1px 7px;
+  color: #f0d4ff;
+  background: #8756ab45;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.journalToolbar, .journalHeading, .journalControls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.journalToolbar, .journalHeading { justify-content: space-between; }
+.journalToolbar label.check { margin-block: 4px; }
+.journalControls { margin-top: 9px; }
+.journalControls .primary { width: auto; margin: 0; }
+.journalAction { border: 1px solid #494949; }
+.journalList { list-style: none; padding: 0; margin: 12px 0 0; }
+.journalEntry { padding: 12px 0; border-top: 1px solid var(--line); }
+.journalHeading { align-items: baseline; }
+.journalHeading time { color: var(--muted); font-size: 12px; }
+.journalMeta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 7px 0; font-size: 13px; }
+.journalMeta dt { color: var(--muted); }
+.journalMeta dd { margin: 0; overflow-wrap: anywhere; }
+.journalStatus { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #ffffff10; font-size: 12px; }
+.journalStatus.statusQueued { color: #9ce0c7; background: #72d8b618; }
+.journalStatus.statusFailed, .journalStatus.statusUncertain { color: #f5ca9e; background: #f5ae9e17; }

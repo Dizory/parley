@@ -1,4 +1,12 @@
-use std::sync::{Arc, Barrier, Mutex};
+use std::{
+    fs,
+    process::Command,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+};
 
 use tempfile::tempdir;
 
@@ -7,26 +15,6 @@ use super::*;
 const ROOM: &str = "!room:example.org";
 const SENDER: &str = "@trusted:example.org";
 const EVENT: &str = "$event";
-
-#[derive(Clone, Default)]
-struct FakeQueue {
-    calls: Arc<Mutex<Vec<(Uuid, String)>>>,
-    fail: bool,
-}
-
-impl QueueSink for FakeQueue {
-    fn queue(&self, thread_id: Uuid, message: &str) -> Result<(), QueueError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((thread_id, message.to_owned()));
-        if self.fail {
-            Err(io::Error::other("simulated failure").into())
-        } else {
-            Ok(())
-        }
-    }
-}
 
 fn binding(alias: &str, target: u128) -> Binding {
     Binding {
@@ -49,9 +37,9 @@ fn incoming(body: &str) -> IncomingEvent<'_> {
 #[test]
 fn routes_only_direct_mentions_in_the_bound_room_from_trusted_users() {
     let dir = tempdir().unwrap();
-    let queue = FakeQueue::default();
     let route = binding("Агент", 1);
-    let relay = Relay::open(dir.path(), vec![route.clone()], queue.clone()).unwrap();
+    let bindings = [route.clone()];
+    let journal = Journal::open(dir.path()).unwrap();
     for body in [
         "Агент",
         "name@агент",
@@ -62,170 +50,313 @@ fn routes_only_direct_mentions_in_the_bound_room_from_trusted_users() {
         "https://example.org/@агент",
         "@@агент",
     ] {
-        assert!(relay.handle(incoming(body)).unwrap().is_empty(), "{body}");
+        assert!(
+            journal
+                .enqueue(&bindings, incoming(body))
+                .unwrap()
+                .is_empty(),
+            "{body}"
+        );
     }
     let event = incoming("Привет (@АГЕНТ)! Чувствительный текст.");
     assert!(
-        relay
-            .handle(IncomingEvent {
-                room_id: "!wrong:example.org",
-                ..event
-            })
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        relay
-            .handle(IncomingEvent {
-                sender_id: "@other:example.org",
-                ..event
-            })
-            .unwrap()
-            .is_empty()
-    );
-    let deliveries = relay.handle(event).unwrap();
-    let delivery = &deliveries[0];
-    assert!(matches!(delivery.outcome, DeliveryOutcome::Queued));
-    assert_eq!(
-        queue.calls.lock().unwrap().as_slice(),
-        &[(
-            route.thread_id,
-            format!(
-                "You were mentioned in Matrix. Parley event reference: {}.",
-                delivery.event_ref
+        journal
+            .enqueue(
+                &bindings,
+                IncomingEvent {
+                    room_id: "!wrong:example.org",
+                    ..event
+                }
             )
-        )]
+            .unwrap()
+            .is_empty()
     );
-    let records = fs::read_dir(dir.path())
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(records.len(), 1);
-    let record = fs::read_to_string(records[0].path()).unwrap();
-    assert!(!record.contains("Чувствительный текст"));
-    let metadata = relay
-        .lookup(route.thread_id, &delivery.event_ref)
-        .unwrap()
-        .unwrap();
+    assert!(
+        journal
+            .enqueue(
+                &bindings,
+                IncomingEvent {
+                    sender_id: "@other:example.org",
+                    ..event
+                }
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let deliveries = journal.enqueue(&bindings, event).unwrap();
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.thread_id, route.thread_id);
+    assert_eq!(delivery.state, DeliveryState::Pending);
+    let payload = fs::read_to_string(dir.path().join(format!("{}.record", delivery.id))).unwrap();
+    assert!(delivery.matches_message(event));
+    assert!(!delivery.matches_message(IncomingEvent {
+        event_id: "$other",
+        ..event
+    }));
+    assert!(!delivery.matches_message(IncomingEvent {
+        sender_id: "@other:example.org",
+        ..event
+    }));
+    assert!(!delivery.matches_message(IncomingEvent {
+        room_id: "!wrong:example.org",
+        ..event
+    }));
+    assert!(!delivery.matches_message(IncomingEvent {
+        body: "@агент-2",
+        ..event
+    }));
+    assert!(delivery.authorized(&bindings));
+    assert!(!delivery.authorized(&[binding("Агент", 2)]));
+    assert!(!payload.contains("Чувствительный текст"));
+    let wire = serde_json::from_str::<serde_json::Value>(&payload).unwrap();
+    assert_eq!(wire["state"], "Pending");
+    assert_eq!(wire["roomId"], ROOM);
+    assert_eq!(wire["eventId"], EVENT);
+    assert_eq!(wire["senderId"], SENDER);
+    assert!(journal.status("../some-file").unwrap().is_none());
+}
+
+#[test]
+fn persists_frozen_target_and_requires_authorization_before_retry() {
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let event = incoming("@bot @other");
+    let bindings = [binding("bot", 1), binding("other", 2)];
+    let made = journal.enqueue(&bindings, event).unwrap();
+    let id = &made[0].id;
+
+    let changed = [binding("BOT", 3), binding("other", 2)];
+    let duplicate = journal.enqueue(&changed, event).unwrap();
+    assert_eq!(duplicate, made);
     assert_eq!(
-        (
-            metadata.room_id.as_str(),
-            metadata.sender_id.as_str(),
-            metadata.event_id.as_str()
-        ),
-        (ROOM, SENDER, EVENT)
-    );
-    assert!(
-        relay
-            .lookup(Uuid::from_u128(2), &delivery.event_ref)
+        journal
+            .dispatch(id, &changed, |_| panic!("original target changed"))
             .unwrap()
-            .is_none()
+            .state,
+        DeliveryState::Failed
     );
-    assert!(
-        relay
-            .lookup(route.thread_id, "../some-file")
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        journal.resolve(id, false).unwrap().state,
+        DeliveryState::Pending
+    );
+    assert_eq!(
+        journal.resolve(id, false).unwrap().state,
+        DeliveryState::Pending
     );
 
-    let revoked = Relay::open(dir.path(), vec![], queue).unwrap();
-    assert!(
-        revoked
-            .lookup(route.thread_id, &delivery.event_ref)
+    let mut revoked = bindings.clone();
+    revoked[0].trusted_senders = vec!["@other:example.org".into()];
+    assert_eq!(
+        journal
+            .dispatch(id, &revoked, |_| panic!("sender revoked"))
             .unwrap()
-            .is_none()
+            .state,
+        DeliveryState::Failed
+    );
+    assert_eq!(
+        journal.resolve(id, false).unwrap().state,
+        DeliveryState::Pending
+    );
+    assert_eq!(
+        journal
+            .dispatch(id, &bindings, |record| {
+                assert_eq!(record.state, DeliveryState::Sending);
+                assert_eq!(record.thread_id, bindings[0].thread_id);
+                assert_eq!(
+                    journal.status(id).unwrap().unwrap().state,
+                    DeliveryState::Sending
+                );
+                Ok(())
+            })
+            .unwrap()
+            .state,
+        DeliveryState::Queued
+    );
+    assert_eq!(
+        journal.resolve(id, false).unwrap().state,
+        DeliveryState::Queued
+    );
+    assert_eq!(journal.fail(id).unwrap().state, DeliveryState::Queued);
+}
+
+#[test]
+fn ambiguous_failure_requires_owner_resolution_after_reopening() {
+    let dir = tempdir().unwrap();
+    let bindings = [binding("bot", 1)];
+    let event = incoming("@bot");
+    let journal = Journal::open(dir.path()).unwrap();
+    let records = journal.enqueue(&bindings, event).unwrap();
+    let id = &records[0].id;
+    let result = journal
+        .dispatch(id, &bindings, |_| {
+            Err(io::Error::other("simulated failure").into())
+        })
+        .unwrap();
+    assert_eq!(result.state, DeliveryState::Uncertain);
+    drop(journal);
+
+    let journal = Journal::open(dir.path()).unwrap();
+    assert_eq!(journal.enqueue(&bindings, event).unwrap(), vec![result]);
+    assert_eq!(
+        journal
+            .dispatch(id, &bindings, |_| panic!("automatic retry"))
+            .unwrap()
+            .state,
+        DeliveryState::Uncertain
+    );
+    assert_eq!(
+        journal.resolve(id, true).unwrap().state,
+        DeliveryState::Queued
+    );
+    assert_eq!(
+        journal
+            .dispatch(id, &bindings, |_| panic!("already delivered"))
+            .unwrap()
+            .state,
+        DeliveryState::Queued
     );
 }
 
 #[test]
-fn deduplicates_ambiguous_failures_after_reopening_and_delivers_to_each_target() {
+fn concurrent_enqueue_and_dispatch_only_run_one_transport() {
     let dir = tempdir().unwrap();
-    let failing = FakeQueue {
-        fail: true,
-        ..FakeQueue::default()
-    };
-    let routes = vec![
-        binding("bot", 1),
-        binding("other", 2),
-        binding("alternate", 1),
-    ];
-    let relay = Relay::open_with_locale(
-        dir.path(),
-        routes.clone(),
-        failing.clone(),
-        NotificationLocale::Ru,
-    )
-    .unwrap();
-    let event = incoming("@bot @other @alternate");
-    let attempted = relay.handle(event).unwrap();
-    assert_eq!(attempted.len(), 2);
-    assert!(
-        attempted
-            .iter()
-            .all(|delivery| matches!(delivery.outcome, DeliveryOutcome::Unconfirmed(_)))
-    );
-    assert!(
-        failing.calls.lock().unwrap()[0]
-            .1
-            .starts_with("Вас упомянули в Matrix.")
-    );
-    drop(relay);
-
-    let queue = FakeQueue::default();
-    let reopened = Relay::open(dir.path(), routes, queue.clone()).unwrap();
-    let duplicates = reopened.handle(event).unwrap();
-    assert!(
-        duplicates
-            .iter()
-            .all(|delivery| matches!(delivery.outcome, DeliveryOutcome::AlreadyClaimed))
-    );
-    assert_eq!(duplicates[0].event_ref, attempted[0].event_ref);
-    assert!(queue.calls.lock().unwrap().is_empty());
-}
-
-#[test]
-fn only_one_relay_instance_claims_a_concurrent_delivery() {
-    let dir = tempdir().unwrap();
-    let queue = FakeQueue::default();
+    let calls = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(Barrier::new(8));
-    let outcomes: Vec<_> = (0..8)
+    let ids: Vec<_> = (0..8)
         .map(|_| {
-            let relay = Relay::open(dir.path(), vec![binding("bot", 1)], queue.clone()).unwrap();
+            let journal = Journal::open(dir.path()).unwrap();
             let barrier = barrier.clone();
+            let calls = calls.clone();
             std::thread::spawn(move || {
+                let bindings = [binding("bot", 1)];
                 barrier.wait();
-                relay
-                    .handle(incoming("@bot"))
+                let entry = journal
+                    .enqueue(&bindings, incoming("@bot"))
                     .unwrap()
                     .pop()
+                    .unwrap();
+                journal
+                    .dispatch(&entry.id, &bindings, |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
                     .unwrap()
-                    .outcome
+                    .id
             })
         })
         .collect::<Vec<_>>()
         .into_iter()
         .map(|thread| thread.join().unwrap())
         .collect();
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        outcomes
-            .iter()
-            .filter(|o| matches!(o, DeliveryOutcome::Queued))
-            .count(),
-        1
+        Journal::open(dir.path()).unwrap().list().unwrap()[0].state,
+        DeliveryState::Queued
+    );
+}
+
+#[test]
+fn opening_during_live_send_does_not_recover_it() {
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let bindings = [binding("bot", 1)];
+    let id = journal.enqueue(&bindings, incoming("@bot")).unwrap()[0]
+        .id
+        .clone();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (leave_tx, leave_rx) = mpsc::channel();
+
+    let thread = {
+        let id = id.clone();
+        let other_bindings = bindings.clone();
+        std::thread::spawn(move || {
+            journal.dispatch(&id, &other_bindings, |_| {
+                entered_tx.send(()).unwrap();
+                leave_rx.recv().unwrap();
+                Ok(())
+            })
+        })
+    };
+    entered_rx.recv().unwrap();
+    let observer = Journal::open(dir.path()).unwrap();
+    let observed = observer.status(&id).unwrap().unwrap().state;
+    let resolve = observer.resolve(&id, false);
+    let competing_dispatch = observer.dispatch(&id, &bindings, |_| panic!("second live sender"));
+    leave_tx.send(()).unwrap();
+    assert_eq!(observed, DeliveryState::Sending);
+    assert!(matches!(resolve, Err(RelayError::Busy)));
+    assert_eq!(competing_dispatch.unwrap().state, DeliveryState::Sending);
+    assert_eq!(thread.join().unwrap().unwrap().state, DeliveryState::Queued);
+}
+
+#[test]
+fn unexpected_process_exit_recovers_to_uncertain() {
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let bindings = [binding("bot", 1)];
+    let id = journal.enqueue(&bindings, incoming("@bot")).unwrap()[0]
+        .id
+        .clone();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::crash_during_transport_helper"])
+        .env("PARLEY_RELAY_TEST_CRASH_ROOT", dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(23));
+    assert_eq!(
+        journal.status(&id).unwrap().unwrap().state,
+        DeliveryState::Sending
+    );
+    let recovered = Journal::open(dir.path()).unwrap();
+    assert_eq!(
+        recovered.status(&id).unwrap().unwrap().state,
+        DeliveryState::Uncertain
     );
     assert_eq!(
-        outcomes
-            .iter()
-            .filter(|o| matches!(o, DeliveryOutcome::AlreadyClaimed))
-            .count(),
-        7
+        recovered
+            .dispatch(&id, &bindings, |_| panic!("automatic retry"))
+            .unwrap()
+            .state,
+        DeliveryState::Uncertain
     );
-    assert_eq!(queue.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn crash_during_transport_helper() {
+    let Some(directory) = std::env::var_os("PARLEY_RELAY_TEST_CRASH_ROOT") else {
+        return;
+    };
+    let journal = Journal::open(directory).unwrap();
+    let id = &journal.list().unwrap()[0].id;
+    journal
+        .dispatch(id, &[binding("bot", 1)], |_| std::process::exit(23))
+        .unwrap();
+    panic!("transport was not called");
+}
+
+#[test]
+fn recognizes_legacy_claim_even_after_rerouting() {
+    let dir = tempdir().unwrap();
+    let old_target = Uuid::from_u128(1);
+    let metadata =
+        serde_json::json!({"roomId":ROOM,"eventId":EVENT,"senderId":SENDER,"threadId":old_target});
+    fs::write(dir.path().join("a".repeat(64)), metadata.to_string()).unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let bindings = [binding("bot", 2)];
+    let records = journal.enqueue(&bindings, incoming("@bot")).unwrap();
+    assert_eq!(records[0].thread_id, old_target);
+    assert_eq!(records[0].state, DeliveryState::Uncertain);
+    assert_eq!(
+        journal
+            .dispatch(&records[0].id, &bindings, |_| panic!("legacy attempt"))
+            .unwrap(),
+        records[0]
+    );
 }
 
 #[test]
 fn validates_binding_wire_format_and_rejects_normalized_duplicates() {
-    let dir = tempdir().unwrap();
     let route = binding("Йод", 1);
     let serialized = serde_json::to_value(&route).unwrap();
     assert_eq!(serialized["roomId"], ROOM);
@@ -234,10 +365,24 @@ fn validates_binding_wire_format_and_rejects_normalized_duplicates() {
         serde_json::from_value::<Binding>(serialized).unwrap(),
         route
     );
-
-    let duplicates = vec![route.clone(), binding("и\u{306}од", 2)];
     assert!(matches!(
-        Relay::open(dir.path(), duplicates, FakeQueue::default()),
+        validate_bindings(&[route, binding("и\u{306}од", 2)]),
         Err(RelayError::Binding { index: 1, .. })
     ));
+}
+
+#[test]
+fn multiple_aliases_for_one_thread_share_the_original_delivery() {
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let event = incoming("@bot @also");
+    let bindings = [binding("bot", 1), binding("also", 1)];
+    let first = journal.enqueue(&bindings, event).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].alias, "bot");
+    assert_eq!(journal.list().unwrap(), first);
+    let reversed = [binding("also", 1), binding("bot", 1)];
+    assert_eq!(journal.enqueue(&reversed, event).unwrap(), first);
+    let rerouted = [binding("bot", 2), binding("also", 1)];
+    assert_eq!(journal.enqueue(&rerouted, event).unwrap(), first);
 }

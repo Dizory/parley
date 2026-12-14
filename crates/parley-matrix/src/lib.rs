@@ -1,20 +1,26 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use matrix_sdk::{
-    Client, Room as SdkRoom, RoomState,
+    Client, EncryptionState, Room as SdkRoom, RoomState,
     config::SyncSettings,
     deserialized_responses::TimelineEvent,
     room::MessagesOptions,
     ruma::{
-        OwnedRoomId, RoomId, UserId,
-        api::client::room::create_room::v3::{Request as CreateRoomRequest, RoomPreset},
+        EventId, OwnedRoomId, RoomId, UserId,
+        api::client::room::{
+            create_room::v3::{Request as CreateRoomRequest, RoomPreset},
+            get_room_event::v3::Request as GetRoomEventRequest,
+        },
         events::{
-            AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, SyncMessageLikeEvent,
+            AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, AnyTimelineEvent,
+            InitialStateEvent, MessageLikeEvent, SyncMessageLikeEvent,
             room::{
+                encrypted::OriginalSyncRoomEncryptedEvent,
                 encryption::RoomEncryptionEventContent,
                 message::{MessageType, Relation, RoomMessageEventContent},
             },
         },
+        serde::Raw,
     },
 };
 use serde::Serialize;
@@ -50,6 +56,8 @@ pub enum MatrixError {
     MissingCredentials,
     #[error("Enter a valid Matrix room ID.")]
     InvalidRoomId,
+    #[error("Enter a valid Matrix event ID.")]
+    InvalidEventId,
     #[error("Enter a valid Matrix user ID such as @name:example.org.")]
     InvalidUserId,
     #[error("This Matrix room is unavailable.")]
@@ -58,12 +66,14 @@ pub enum MatrixError {
     RoomNotJoined,
     #[error("This room does not have a pending invitation.")]
     RoomNotInvited,
-    #[error("Message sending requires confirmed end-to-end encryption.")]
+    #[error("This operation requires confirmed end-to-end encryption.")]
     RoomNotEncrypted,
     #[error("Enter a room name.")]
     MissingRoomName,
     #[error("Enter a message.")]
     MissingMessage,
+    #[error("The original encrypted Matrix text message could not be verified and decrypted.")]
+    MessageUnavailable,
     #[error("Could not initialize the HTTPS connection.")]
     ClientSetup,
     #[error("Matrix login failed. Check the homeserver, credentials, and password login support.")]
@@ -172,9 +182,7 @@ impl MatrixSession {
                 continue;
             }
             for event in update.timeline.events {
-                if event.encryption_info().is_some()
-                    && let Some(message) = read_text(&event)
-                {
+                if let Some(message) = read_encrypted_text(&event, &room_id) {
                     new_messages.push((room_id.to_string(), message));
                 }
             }
@@ -198,15 +206,69 @@ impl MatrixSession {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let encryption = room
+            .latest_encryption_state()
+            .await
+            .map_err(|_| MatrixError::Request("checking room encryption"))?;
+        let encrypted_only = !matches!(encryption, EncryptionState::NotEncrypted);
         let limit = limit.min(100);
         let mut options = MessagesOptions::backward();
         options.limit = limit.into();
-        options.filter.types = Some(vec!["m.room.message".into(), "m.room.encrypted".into()]);
+        options.filter.types = Some(if encrypted_only {
+            vec!["m.room.encrypted".into()]
+        } else {
+            vec!["m.room.message".into()]
+        });
         let page = room
             .messages(options)
             .await
             .map_err(|_| MatrixError::Request("message history"))?;
-        Ok(page.chunk.iter().rev().filter_map(read_text).collect())
+        Ok(page
+            .chunk
+            .iter()
+            .rev()
+            .filter_map(|event| {
+                if encrypted_only
+                    || !matches!(room.encryption_state(), EncryptionState::NotEncrypted)
+                {
+                    read_encrypted_text(event, room.room_id())
+                } else {
+                    read_text(event)
+                }
+            })
+            .collect())
+    }
+
+    pub async fn message(&self, room_id: &str, event_id: &str) -> Result<Message, MatrixError> {
+        let event_id = EventId::parse(event_id).map_err(|_| MatrixError::InvalidEventId)?;
+        let _sync = self.sync.lock().await;
+        let room = self.joined_room(room_id)?;
+        let room_id = room.room_id();
+        if !room
+            .latest_encryption_state()
+            .await
+            .map_err(|_| MatrixError::Request("checking room encryption"))?
+            .is_encrypted()
+        {
+            return Err(MatrixError::RoomNotEncrypted);
+        }
+
+        let request = GetRoomEventRequest::new(room_id.to_owned(), event_id.clone());
+        let response = self
+            .client
+            .send(request)
+            .await
+            .map_err(|_| MatrixError::Request("fetching the Matrix message"))?;
+        let encrypted = original_ciphertext(&response.event, room_id, &event_id)
+            .ok_or(MatrixError::MessageUnavailable)?;
+        let event = room
+            .decrypt_event(encrypted, None)
+            .await
+            .map_err(|_| MatrixError::MessageUnavailable)?;
+
+        read_encrypted_text(&event, room_id)
+            .filter(|message| message.id == event_id.as_str())
+            .ok_or(MatrixError::MessageUnavailable)
     }
 
     pub async fn create_encrypted_room(&self, name: &str) -> Result<Room, MatrixError> {
@@ -346,6 +408,30 @@ async fn room_summary(room: &SdkRoom) -> Room {
     }
 }
 
+fn original_ciphertext<'a>(
+    event: &'a Raw<AnyTimelineEvent>,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> Option<&'a Raw<OriginalSyncRoomEncryptedEvent>> {
+    let AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomEncrypted(
+        MessageLikeEvent::Original(ciphertext),
+    )) = event.deserialize().ok()?
+    else {
+        return None;
+    };
+    (ciphertext.room_id == room_id && ciphertext.event_id == event_id)
+        .then(|| event.cast_ref_unchecked())
+}
+
+fn read_encrypted_text(event: &TimelineEvent, room_id: &RoomId) -> Option<Message> {
+    event.encryption_info()?;
+    let payload_room_id = event.raw().get_field::<OwnedRoomId>("room_id").ok()??;
+    if payload_room_id != room_id {
+        return None;
+    }
+    read_text(event)
+}
+
 fn read_text(event: &TimelineEvent) -> Option<Message> {
     let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
         SyncMessageLikeEvent::Original(event),
@@ -370,7 +456,12 @@ fn read_text(event: &TimelineEvent) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::serde::Raw;
+    use matrix_sdk::{
+        deserialized_responses::{
+            AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, VerificationState,
+        },
+        ruma::{event_id, room_id, user_id},
+    };
 
     #[test]
     fn rejects_cleartext_and_url_credentials() {
@@ -417,6 +508,71 @@ mod tests {
             r#"{"msgtype":"m.text","body":"* edited","m.new_content":{"msgtype":"m.text","body":"edited"},"m.relates_to":{"rel_type":"m.replace","event_id":"$original:example.org"}}"#,
         );
         assert!(read_text(&replacement).is_none());
+    }
+
+    #[test]
+    fn only_accepts_the_requested_original_ciphertext_envelope() {
+        let room = room_id!("!room:example.org");
+        let event = event_id!("$message:example.org");
+        let encrypted = r#"{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"ciphertext","session_id":"session"}"#;
+        let ciphertext = room_event("m.room.encrypted", encrypted, "");
+        assert!(original_ciphertext(&ciphertext, room, event).is_some());
+        assert!(original_ciphertext(&ciphertext, room_id!("!other:example.org"), event).is_none());
+        assert!(original_ciphertext(&ciphertext, room, event_id!("$other:example.org")).is_none());
+
+        let plaintext = room_event(
+            "m.room.message",
+            r#"{"msgtype":"m.text","body":"hello"}"#,
+            "",
+        );
+        assert!(original_ciphertext(&plaintext, room, event).is_none());
+
+        let redacted = room_event(
+            "m.room.encrypted",
+            "{}",
+            r#","unsigned":{"redacted_because":{"type":"m.room.redaction","event_id":"$redaction:example.org","origin_server_ts":1713000000002,"sender":"@alice:example.org","content":{"redacts":"$message:example.org"}}}"#,
+        );
+        assert!(original_ciphertext(&redacted, room, event).is_none());
+    }
+
+    #[test]
+    fn encrypted_text_requires_decryption_and_the_payload_room() {
+        let room = room_id!("!room:example.org");
+        let raw = room_event(
+            "m.room.message",
+            r#"{"msgtype":"m.text","body":"hello"}"#,
+            "",
+        );
+        assert!(
+            read_encrypted_text(&TimelineEvent::from_plaintext(raw.clone().cast()), room).is_none()
+        );
+        let decrypted = TimelineEvent::from_decrypted(
+            DecryptedRoomEvent {
+                event: raw,
+                encryption_info: Arc::new(EncryptionInfo {
+                    sender: user_id!("@alice:example.org").to_owned(),
+                    sender_device: None,
+                    forwarder: None,
+                    algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                        curve25519_key: String::new(),
+                        sender_claimed_keys: Default::default(),
+                        session_id: None,
+                    },
+                    verification_state: VerificationState::Verified,
+                }),
+                unsigned_encryption_info: None,
+            },
+            None,
+        );
+        assert_eq!(read_encrypted_text(&decrypted, room).unwrap().body, "hello");
+        assert!(read_encrypted_text(&decrypted, room_id!("!other:example.org")).is_none());
+    }
+
+    fn room_event(event_type: &str, content: &str, extra: &str) -> Raw<AnyTimelineEvent> {
+        Raw::from_json_string(format!(
+            r#"{{"type":"{event_type}","room_id":"!room:example.org","event_id":"$message:example.org","sender":"@alice:example.org","origin_server_ts":1713000000001,"content":{content}{extra}}}"#
+        ))
+        .unwrap()
     }
 
     fn text_event(content: &str) -> TimelineEvent {
